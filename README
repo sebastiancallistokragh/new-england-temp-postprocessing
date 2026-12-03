@@ -1,0 +1,49 @@
+# Statistical Post-Processing of Surface Temperature Forecast Bias in New England
+
+**Author:** Sebastian Callisto Kragh  
+**Course:** Data Science II — Final Project (Fall 2026)  
+
+## Overview
+Gridded Numerical Weather Prediction (NWP) models systematically misestimate 2-meter surface temperatures across complex coastlines and steep terrain. This project evaluates statistical post-processing methods across an eight-station New England network over a three-year period (**October 15, 2023 – October 15, 2026**; **209,410 matched hourly observations**).
+
+Using a strict two-year training / one-year out-of-sample chronological split (`n = 137,244` train; `n = 68,690` test), we compare an explanatory interaction linear model, Ordinary Least Squares (OLS), a Random Forest (`ranger`), and Generalized Additive Models (`mgcv::bam`) incorporating station-specific cyclic cubic regression splines (`bs = "cc"`) for diurnal, seasonal, and wind-direction cycles alongside leak-free 24-, 48-, and 72-hour observation lags.
+
+## Station Network
+| Station | Location | Elevation (m) | Approx. Distance to Coast (km) | Microclimate Regime |
+| :--- | :--- | :---: | :---: | :--- |
+| **ACK** | Nantucket, MA | 9 | 0 | Offshore island; pure maritime exposure |
+| **BOS** | Boston, MA | 19 | 1 | Urban coastal; strong sea-breeze corridor |
+| **PWM** | Portland, ME | 27 | 5 | Northern coastal; Gulf of Maine influence |
+| **BTV** | Burlington, VT | 66 | 240 | Inland valley adjacent to Lake Champlain |
+| **CON** | Concord, NH | 88 | 60 | Inland river valley; nocturnal cold pooling |
+| **CAR** | Caribou, ME | 137 | 175 | Northern interior; continental polar air masses |
+| **ORH** | Worcester, MA | 153 | 65 | Elevated central plateau |
+| **MWN** | Mount Washington, NH | 1,899 | 115 | Extreme alpine summit; severe orographic effects |
+
+## Key Out-of-Sample Results (Oct 2025 – Oct 2026)
+| Model | Test RMSE (°F) | Test MAE (°F) | RMSE Reduction vs. Raw | 95% Day-Block Bootstrap CI |
+| :--- | :---: | :---: | :---: | :---: |
+| Raw Open-Meteo (Baseline) | 3.55 | 2.47 | — | — |
+| OLS (24h lag) | 3.23 | 2.38 | +9.10% | [6.78%, 11.2%] |
+| Random Forest (`ranger`, 24h lag) | 3.06 | 2.25 | +13.8% | [9.45%, 17.9%] |
+| GAM (72h lag) | 2.91 | 2.15 | +18.2% | [16.1%, 20.1%] |
+| GAM (48h lag) | 2.90 | 2.15 | +18.4% | [16.3%, 20.3%] |
+| **GAM (24h lag)** | **2.88** | **2.13** | **+19.0%** | **[16.9%, 21.0%]** |
+
+* **Topographic & Coastal Concentration:** Greatest GAM gains occur at Mount Washington (`+29.1%`), Boston (`+25.6%`), and Nantucket (`+24.9%`, where OLS achieved `0.0%` improvement).
+* **Formal Significance:** Bartlett HAC Diebold–Mariano tests on daily MSE differentials confirm statistically significant gains over both the raw forecast (`DM = 7.57, p = 3.61e-14`) and OLS (`DM = 13.3, p = 1.97e-40`).
+* **Regime Robustness:** Cuts summer afternoon (12:00–17:00) RMSE by `23.6%` (`3.46°F` to `2.64°F`) and heat-extreme (top 5%) RMSE by `21.8%`.
+
+## Repository Structure
+* `R/01_data_acquisition_and_eda.R`: Parses `datameto.csv`, fetches and caches one-year IEM ASOS observation chunks, resolves the `+4h` clock alignment dynamically, and exports exploratory figures (`plots/eda_*.png`).
+* `R/02_feature_engineering_and_modeling.R`: Engineers wind vectors, onshore flags, and exact timestamp-shifted lags; builds the chronological split; fits explanatory LM, OLS, Random Forest, and 24h/48h/72h GAMs.
+* `R/03_validation_and_diagnostics.R`: Computes out-of-sample metrics, day-block bootstrap CIs (`B = 1,000`), exact MSE bias–variance decomposition, HAC Diebold–Mariano tests, residual ACF diagnostics, regime stress tests, and final figures (`plots/final_*.png`).
+* `data/processed/`: Final exported summary CSV tables.
+* `plots/`: High-resolution figures included in the final report.
+* `report/`: Final written project report.
+
+## How to Reproduce
+1. Install required R packages:
+   ```r
+   install.packages(c("tidyverse", "lubridate", "mgcv", "ranger"))
+  ```                                                                                                                      
