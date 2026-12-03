@@ -1,0 +1,286 @@
+# 03_VALIDATION_AND_DIAGNOSTICS.R
+# Out-of-sample evaluation, day-block bootstrap CIs, MSE bias-variance
+# decomposition, Diebold-Mariano HAC tests, ACF diagnostics, regime stress
+# tests, and publication-ready plots.
+library(tidyverse)
+library(lubridate)
+library(mgcv)
+library(ranger)
+
+test_df    <- readRDS("data/processed/test_df.rds")
+ols_24     <- readRDS("models/ols_24.rds")
+rf_24      <- readRDS("models/rf_24.rds")
+gam_models <- readRDS("models/gam_models.rds")
+
+rmse <- function(actual, pred) sqrt(mean((actual - pred)^2))
+mae  <- function(actual, pred) mean(abs(actual - pred))
+# 1. Generate Out-of-Sample Predictions
+test_preds <- test_df %>%
+  mutate(
+    date       = as.Date(time_local),
+    pred_raw   = forecast_temp_f,
+    pred_ols24 = as.numeric(predict(ols_24, newdata = test_df)),
+    pred_rf24  = predict(rf_24, data = test_df)$predictions,
+    pred_gam24 = as.numeric(predict(gam_models$lag_24, newdata = test_df)),
+    pred_gam48 = as.numeric(predict(gam_models$lag_48, newdata = test_df)),
+    pred_gam72 = as.numeric(predict(gam_models$lag_72, newdata = test_df)),
+    err_raw    = pred_raw   - observed_temp_f,
+    err_ols    = pred_ols24 - observed_temp_f,
+    err_gam    = pred_gam24 - observed_temp_f
+  )
+
+# 3. Day-Block Bootstrapped 95% CIs (B = 1,000)
+daily_se <- test_preds %>%
+  group_by(date) %>%
+  summarize(
+    n      = n(),
+    se_raw = sum((observed_temp_f - pred_raw)^2),
+    se_ols = sum((observed_temp_f - pred_ols24)^2),
+    se_rf  = sum((observed_temp_f - pred_rf24)^2),
+    se_g24 = sum((observed_temp_f - pred_gam24)^2),
+    se_g48 = sum((observed_temp_f - pred_gam48)^2),
+    se_g72 = sum((observed_temp_f - pred_gam72)^2),
+    .groups = "drop"
+  )
+
+set.seed(42)
+n_days <- nrow(daily_se)
+boot_ci <- map_dfr(seq_len(1000), function(b) {
+  d     <- daily_se[sample.int(n_days, n_days, replace = TRUE), ]
+  tot   <- sum(d$n)
+  r_raw <- sqrt(sum(d$se_raw) / tot)
+  tibble(
+    OLS_24 = (r_raw - sqrt(sum(d$se_ols) / tot)) / r_raw * 100,
+    RF_24  = (r_raw - sqrt(sum(d$se_rf)  / tot)) / r_raw * 100,
+    GAM_24 = (r_raw - sqrt(sum(d$se_g24) / tot)) / r_raw * 100,
+    GAM_48 = (r_raw - sqrt(sum(d$se_g48) / tot)) / r_raw * 100,
+    GAM_72 = (r_raw - sqrt(sum(d$se_g72) / tot)) / r_raw * 100
+  )
+}) %>%
+  pivot_longer(everything(), names_to = "Model", values_to = "Pct_Imprv") %>%
+  group_by(Model) %>%
+  summarize(
+    Mean_Imprv = mean(Pct_Imprv),
+    CI_Low_95  = quantile(Pct_Imprv, 0.025),
+    CI_High_95 = quantile(Pct_Imprv, 0.975),
+    .groups    = "drop"
+  ) %>%
+  arrange(desc(Mean_Imprv))
+
+print(boot_ci)
+
+# 4. Exact MSE Bias-Variance Decomposition + Skill Score
+bias_var_table <- test_preds %>%
+  group_by(station) %>%
+  summarize(
+    Raw_Bias   = mean(err_raw),
+    Raw_Bias2  = mean(err_raw)^2,
+    Raw_Var    = mean((err_raw - mean(err_raw))^2),
+    Raw_MSE    = mean(err_raw^2),
+    GAM_Bias   = mean(err_gam),
+    GAM_Bias2  = mean(err_gam)^2,
+    GAM_Var    = mean((err_gam - mean(err_gam))^2),
+    GAM_MSE    = mean(err_gam^2),
+    MSE_Skill  = (1 - GAM_MSE / Raw_MSE) * 100,
+    Var_Reduct = (1 - GAM_Var / Raw_Var) * 100,
+    .groups    = "drop"
+  ) %>%
+  arrange(desc(MSE_Skill))
+
+print(bias_var_table, width = Inf)
+# 5. Formal Diebold-Mariano Test (Daily Loss Differentials, Bartlett HAC) ------
+dm_hac_test <- function(loss_bench, loss_cand) {
+  d  <- loss_bench - loss_cand
+  n  <- length(d)
+  L  <- floor(n^(1 / 3))
+  dc <- d - mean(d)
+  g0 <- mean(dc^2)
+  gk <- vapply(seq_len(L), function(k) sum(dc[(k + 1):n] * dc[1:(n - k)]) / n, numeric(1))
+  hac_var <- g0 + 2 * sum((1 - seq_len(L) / (L + 1)) * gk)
+  dm_stat <- mean(d) / sqrt(hac_var / n)
+  tibble(Mean_Loss_Diff = mean(d), DM_Stat = dm_stat, p_value = 2 * pnorm(-abs(dm_stat)))
+}
+
+daily_losses <- test_preds %>%
+  group_by(date) %>%
+  summarize(
+    mse_raw = mean(err_raw^2),
+    mse_ols = mean(err_ols^2),
+    mse_gam = mean(err_gam^2),
+    .groups = "drop"
+  ) %>%
+  arrange(date)
+
+dm_results <- bind_rows(
+  dm_hac_test(daily_losses$mse_raw, daily_losses$mse_ols) %>% mutate(Comparison = "OLS vs. Raw"),
+  dm_hac_test(daily_losses$mse_raw, daily_losses$mse_gam) %>% mutate(Comparison = "GAM vs. Raw"),
+  dm_hac_test(daily_losses$mse_ols, daily_losses$mse_gam) %>% mutate(Comparison = "GAM vs. OLS")
+) %>%
+  select(Comparison, everything())
+
+print(dm_results)
+# 6. Residual Autocorrelation & Excess Kurtosis
+resid_diag <- test_preds %>%
+  arrange(station, time) %>%
+  group_by(station) %>%
+  summarize(
+    ACF_Lag1  = cor(err_gam, lag(err_gam, 1),  use = "complete.obs"),
+    ACF_Lag6  = cor(err_gam, lag(err_gam, 6),  use = "complete.obs"),
+    ACF_Lag24 = cor(err_gam, lag(err_gam, 24), use = "complete.obs"),
+    SD_Resid  = sd(err_gam),
+    Kurtosis  = mean(((err_gam - mean(err_gam)) / sd(err_gam))^4) - 3,
+    .groups   = "drop"
+  )
+
+print(resid_diag)
+# 7. Weather-Regime Stress Test
+station_q <- test_preds %>%
+  group_by(station) %>%
+  summarize(q05 = quantile(observed_temp_f, 0.05), q95 = quantile(observed_temp_f, 0.95), .groups = "drop")
+
+regime_df <- test_preds %>%
+  left_join(station_q, by = "station") %>%
+  mutate(
+    is_cold_extreme = observed_temp_f <= q05,
+    is_heat_extreme = observed_temp_f >= q95,
+    is_high_wind    = wind_speed_mph >= 20,
+    is_summer_pm    = season == "Summer" & hour_local >= 12 & hour_local <= 17
+  )
+
+eval_regime <- function(df, label) {
+  raw_r <- sqrt(mean(df$err_raw^2))
+  gam_r <- sqrt(mean(df$err_gam^2))
+  tibble(
+    Regime         = label,
+    N_Hours        = nrow(df),
+    Raw_RMSE       = raw_r,
+    GAM_RMSE       = gam_r,
+    Pct_RMSE_Imprv = (raw_r - gam_r) / raw_r * 100,
+    Raw_Bias       = mean(df$err_raw),
+    GAM_Bias       = mean(df$err_gam)
+  )
+}
+
+regime_table <- bind_rows(
+  eval_regime(regime_df, "All Test Hours"),
+  eval_regime(filter(regime_df, is_cold_extreme), "Cold Extremes (Bottom 5%)"),
+  eval_regime(filter(regime_df, is_heat_extreme), "Heat Extremes (Top 5%)"),
+  eval_regime(filter(regime_df, is_high_wind),    "High Wind (>= 20 mph)"),
+  eval_regime(filter(regime_df, is_summer_pm),    "Summer Afternoons (12-17h)")
+)
+
+print(regime_table)
+
+# 8. Final Report Plots
+# Overall (single-row summary)
+overall_results <- test_preds %>%
+  summarize(
+    Raw_RMSE   = sqrt(mean(err_raw^2)),
+    OLS_RMSE   = sqrt(mean(err_ols^2)),
+    RF_RMSE    = sqrt(mean((pred_rf24 - observed_temp_f)^2)),
+    GAM24_RMSE = sqrt(mean(err_gam^2)),
+    GAM48_RMSE = sqrt(mean((pred_gam48 - observed_temp_f)^2)),
+    GAM72_RMSE = sqrt(mean((pred_gam72 - observed_temp_f)^2))
+  )
+
+# Per-station summary
+station_results <- test_preds %>%
+  group_by(station) %>%
+  summarize(
+    Raw_RMSE = sqrt(mean(err_raw^2)),
+    OLS_RMSE = sqrt(mean(err_ols^2)),
+    GAM_RMSE = sqrt(mean(err_gam^2)),
+    RF_RMSE  = sqrt(mean((pred_rf24 - observed_temp_f)^2)),
+    .groups  = "drop"
+  )
+# Plot 1: Station RMSE Comparison
+p_station_rmse <- station_results %>%
+  select(station, Raw_RMSE, OLS_RMSE, GAM_RMSE, RF_RMSE) %>%
+  pivot_longer(-station, names_to = "Model", values_to = "RMSE") %>%
+  mutate(Model = factor(
+    recode(Model, Raw_RMSE = "Raw Open-Meteo", OLS_RMSE = "OLS (24h)",
+           GAM_RMSE = "GAM (24h)", RF_RMSE = "Random Forest (24h)"),
+    levels = c("Raw Open-Meteo", "OLS (24h)", "GAM (24h)", "Random Forest (24h)")
+  )) %>%
+  ggplot(aes(x = reorder(station, RMSE), y = RMSE, fill = Model)) +
+  geom_col(position = "dodge", width = 0.75) +
+  scale_fill_viridis_d(option = "cividis") +
+  labs(
+    title    = "Out-of-Sample Temperature RMSE by Station (Oct 2025 - Oct 2026)",
+    subtitle = "Statistical post-processing compared against the unadjusted Open-Meteo baseline",
+    x = "Station", y = "Out-of-Sample RMSE (°F)", fill = "Model"
+  ) +
+  theme_minimal(base_size = 13)
+
+# Plot 2: Day-Block Bootstrap 95% CI vs. 5-10% Target
+p_boot_ci <- boot_ci %>%
+  mutate(Model = fct_reorder(Model, Mean_Imprv)) %>%
+  ggplot(aes(x = Model, y = Mean_Imprv)) +
+  geom_rect(aes(xmin = -Inf, xmax = Inf, ymin = 5, ymax = 10),
+            fill = "lightgreen", alpha = 0.15, inherit.aes = FALSE) +
+  geom_hline(yintercept = c(5, 10), linetype = "dashed", color = "darkgreen", linewidth = 0.6) +
+  geom_errorbar(aes(ymin = CI_Low_95, ymax = CI_High_95), width = 0.2, linewidth = 0.9, color = "#1f4e79") +
+  geom_point(size = 3.5, color = "#1f4e79") +
+  coord_flip() +
+  labs(
+    title    = "Out-of-Sample RMSE Improvement Over Raw Forecast (95% Day-Block Bootstrap CI)",
+    subtitle = "Shaded green band marks the project's 5%-10% benchmark (B = 1,000 resamples)",
+    x = NULL, y = "RMSE Reduction (%)"
+  ) +
+  theme_minimal(base_size = 13)
+
+# Plot 3: Extracted Circular Wind-Direction Smooths (ACK, BOS, MWN)
+focus_stations <- c("ACK", "BOS", "MWN")
+wind_grid <- expand_grid(
+  station            = factor(focus_stations, levels = levels(test_df$station)),
+  wind_direction_deg = seq(0, 360, by = 5)
+) %>%
+  mutate(
+    forecast_temp_f = 60, lag_24 = 60, hour_local = 14, doy = 200, wind_speed_mph = 10,
+    is_onshore      = factor("Offshore_or_Inland", levels = levels(test_df$is_onshore))
+  )
+
+term_preds <- predict(gam_models$lag_24, newdata = wind_grid, type = "terms", se.fit = TRUE)
+
+wind_effects <- map_dfr(focus_stations, function(stn) {
+  idx <- which(wind_grid$station == stn)
+  col <- paste0("s(wind_direction_deg):station", stn)
+  tibble(
+    station            = stn,
+    wind_direction_deg = wind_grid$wind_direction_deg[idx],
+    effect_f           = term_preds$fit[idx, col],
+    se_f               = term_preds$se.fit[idx, col]
+  )
+})
+
+p_wind_smooths <- ggplot(wind_effects, aes(x = wind_direction_deg, y = effect_f, color = station, fill = station)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  geom_ribbon(aes(ymin = effect_f - 1.96 * se_f, ymax = effect_f + 1.96 * se_f), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1.1) +
+  facet_wrap(~ station, ncol = 3) +
+  scale_x_continuous(breaks = c(0, 90, 180, 270, 360),
+                     labels = c("N (0°)", "E (90°)", "S (180°)", "W (270°)", "N (360°)")) +
+  scale_color_viridis_d(option = "cividis", end = 0.85) +
+  scale_fill_viridis_d(option = "cividis", end = 0.85) +
+  labs(
+    title    = "GAM Learned Temperature Adjustment by Wind Direction",
+    subtitle = "Partial effect of circular wind-direction spline (positive = GAM warms forecast; shaded = 95% band)",
+    x = "Wind Direction", y = "Temperature Adjustment (°F)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+
+ggsave("plots/final_01_station_rmse.png",  p_station_rmse, width = 11, height = 6,   dpi = 300)
+ggsave("plots/final_02_bootstrap_ci.png",  p_boot_ci,      width = 10, height = 5.5, dpi = 300)
+ggsave("plots/final_03_wind_smooths.png",  p_wind_smooths, width = 12, height = 4.5, dpi = 300)
+# 9. Export All Summary Tables for Report & GitHub -----------------------------
+write_csv(overall_results, "data/processed/final_overall_results.csv")
+write_csv(station_results, "data/processed/final_station_results.csv")
+write_csv(boot_ci,         "data/processed/final_bootstrap_ci.csv")
+write_csv(bias_var_table,  "data/processed/final_bias_variance_decomp.csv")
+write_csv(dm_results,      "data/processed/final_diebold_mariano.csv")
+write_csv(resid_diag,      "data/processed/final_residual_diagnostics.csv")
+write_csv(regime_table,    "data/processed/final_regime_stress_test.csv")
+message("Validation, diagnostics, plots, and CSV tables exported.")
+
+bias_var_table %>% filter(station == "MWN") %>% print(width = Inf)
