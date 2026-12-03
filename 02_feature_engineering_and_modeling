@@ -1,0 +1,116 @@
+# 02 Feature engineering modeling
+# Builds leak-free features, chronological train/test split, explanatory LM,
+# OLS baseline, Random Forest (ranger), and 24h/48h/72h circular-spline GAMs.
+library(tidyverse)
+library(lubridate)
+library(mgcv)
+library(ranger)
+
+dir.create("models", recursive = TRUE, showWarnings = FALSE)
+n_cores <- max(1L, parallel::detectCores() - 1L)
+
+analytical_weather <- readRDS("data/processed/analytical_weather.rds")
+
+# 1. Feature Engineering (Wind Vectors, Sea-Breeze Flag, Seasonality)
+model_data <- analytical_weather %>%
+  mutate(
+    doy    = yday(time_local),
+    season = factor(case_when(
+      month(time_local) %in% c(12, 1, 2) ~ "Winter",
+      month(time_local) %in% c(3, 4, 5)  ~ "Spring",
+      month(time_local) %in% c(6, 7, 8)  ~ "Summer",
+      TRUE                               ~ "Fall"
+    ), levels = c("Winter", "Spring", "Summer", "Fall")),
+    u_wind = -wind_speed_mph * sin(wind_direction_deg * pi / 180),
+    v_wind = -wind_speed_mph * cos(wind_direction_deg * pi / 180),
+    is_onshore = factor(case_when(
+      station == "ACK" ~ "Onshore",
+      station == "BOS" & wind_direction_deg >= 45 & wind_direction_deg <= 135 ~ "Onshore",
+      station == "PWM" & wind_direction_deg >= 90 & wind_direction_deg <= 180 ~ "Onshore",
+      TRUE ~ "Offshore_or_Inland"
+    )),
+    station = factor(station)
+  )
+# 2. Exact Timestamp-Shifted Lags (Prevents Leakage & Missing-Hour Drift) 
+obs_lookup <- model_data %>% select(station, time, observed_temp_f)
+
+add_exact_lag <- function(df, lookup, h) {
+  lag_name <- paste0("lag_", h)
+  df %>%
+    left_join(
+      lookup %>% mutate(time = time + hours(h)) %>% rename(!!lag_name := observed_temp_f),
+      by = c("station", "time")
+    )
+}
+
+model_data <- model_data %>%
+  add_exact_lag(obs_lookup, 24) %>%
+  add_exact_lag(obs_lookup, 48) %>%
+  add_exact_lag(obs_lookup, 72) %>%
+  drop_na(observed_temp_f, forecast_temp_f, lag_24, lag_48, lag_72,
+          wind_speed_mph, wind_direction_deg)
+# 3. Strict Chronological Train / Test Split (2 Years Train / 1 Year Test) 
+split_cutoff <- as.POSIXct("2025-10-15 00:00:00", tz = "UTC")
+train_df     <- model_data %>% filter(time <  split_cutoff)
+test_df      <- model_data %>% filter(time >= split_cutoff)
+
+message("Train rows: ", nrow(train_df), " | Test rows: ", nrow(test_df))
+
+# 4. Explanatory Linear Model (Spatial, Seasonal, and Onshore Drivers) 
+explanatory_lm <- lm(
+  temp_error ~ (elevation_m + dist_coast_km) * season + is_onshore * season,
+  data = train_df
+)
+print(summary(explanatory_lm))
+
+# 5. Predictive Models: OLS, Random Forest, and Reusable GAM Function 
+ols_24 <- lm(
+  observed_temp_f ~ forecast_temp_f + lag_24 +
+    station * season + factor(hour_local) +
+    u_wind + v_wind + is_onshore,
+  data = train_df
+)
+
+set.seed(42)
+rf_24 <- ranger(
+  observed_temp_f ~ forecast_temp_f + lag_24 + station + elevation_m +
+    dist_coast_km + hour_local + doy + u_wind + v_wind +
+    wind_speed_mph + is_onshore,
+  data          = train_df,
+  num.trees     = 300,
+  min.node.size = 25,
+  num.threads   = n_cores
+)
+
+fit_horizon_gam <- function(data, lag_col) {
+  fml <- as.formula(paste0(
+    "observed_temp_f ~ forecast_temp_f + ", lag_col, " + station + is_onshore + ",
+    "s(hour_local, by = station, bs = 'cc', k = 12) + ",
+    "s(doy, by = station, bs = 'cc', k = 12) + ",
+    "s(wind_direction_deg, by = station, bs = 'cc', k = 12) + ",
+    "s(wind_speed_mph, k = 8)"
+  ))
+  bam(
+    formula  = fml,
+    data     = data,
+    knots    = list(hour_local = c(0, 24), doy = c(1, 366), wind_direction_deg = c(0, 360)),
+    discrete = TRUE,
+    nthreads = min(2L, n_cores)
+  )
+}
+
+gam_models <- map(
+  set_names(c("lag_24", "lag_48", "lag_72")),
+  ~ fit_horizon_gam(train_df, .x)
+)
+
+print(summary(gam_models$lag_24))
+
+# 6. Save Splits and Fitted Models 
+saveRDS(train_df,       "data/processed/train_df.rds")
+saveRDS(test_df,        "data/processed/test_df.rds")
+saveRDS(explanatory_lm, "models/explanatory_lm.rds")
+saveRDS(ols_24,         "models/ols_24.rds")
+saveRDS(rf_24,          "models/rf_24.rds")
+saveRDS(gam_models,     "models/gam_models.rds")
+message("All models fitted and saved cleanly.")
