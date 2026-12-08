@@ -1,0 +1,178 @@
+# 01. Data Aq.
+# Ingesting Open-Meteo hindcast CSV + cached IEM ASOS observations, resolves
+# clock alignment dynamically, saves analytical_weather.rds, and exports EDA.
+library(tidyverse)
+library(lubridate)
+
+dir.create("data/raw/asos_cache", recursive = TRUE, showWarnings = FALSE)
+dir.create("data/processed",      recursive = TRUE, showWarnings = FALSE)
+dir.create("plots",               recursive = TRUE, showWarnings = FALSE)
+# 1. Station Metadata & Open-Meteo Ingestion
+csv_path <- "datameto.csv"
+
+station_meta <- tibble(
+  location_id   = 0:7,
+  station       = c("BOS", "ACK", "PWM", "ORH", "CON", "BTV", "MWN", "CAR"),
+  elevation_m   = c(19, 9, 27, 153, 88, 66, 1899, 137),
+  dist_coast_km = c(1, 0, 5, 65, 60, 240, 115, 175),
+  is_coastal    = c(TRUE, TRUE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE)
+)
+
+header_line <- which(startsWith(readLines(csv_path, warn = FALSE), "location_id,time"))[1]
+stopifnot(!is.na(header_line))
+
+forecast_raw <- read_csv(
+  csv_path,
+  skip      = header_line,
+  col_names = c("location_id", "time", "forecast_temp_f", "precip_in",
+                "wind_speed_mph", "wind_direction_deg", "extra"),
+  col_types = cols(.default = col_character()),
+  progress  = FALSE
+) %>%
+  transmute(
+    location_id        = as.integer(location_id),
+    time = with_tz(
+  as.POSIXct(time, format = "%Y-%m-%dT%H:%M", tz = "America/New_York"),
+  "UTC"
+),
+    forecast_temp_f    = as.numeric(forecast_temp_f),
+    wind_speed_mph     = as.numeric(wind_speed_mph),
+    wind_direction_deg = as.numeric(wind_direction_deg)
+  ) %>%
+  left_join(station_meta %>% select(location_id, station), by = "location_id") %>%
+  select(station, time, forecast_temp_f, wind_speed_mph, wind_direction_deg)
+
+stopifnot(nrow(forecast_raw) > 0, !anyNA(forecast_raw$time), !anyNA(forecast_raw$station))
+# 2. Cached IEM ASOS Acquisition (1-Year Chunks with Retries)
+fetch_asos_cached <- function(stn, start, end, max_tries = 3) {
+  cache_file <- file.path("data/raw/asos_cache", paste0(stn, "_", start, ".rds"))
+  if (file.exists(cache_file)) return(readRDS(cache_file))
+
+  url <- paste0(
+    "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?",
+    "station=", stn, "&data=tmpf&tz=Etc/UTC&format=onlycomma",
+    "&latlon=no&elev=no&missing=M&trace=T&direct=no&report_type=3&report_type=4",
+    "&year1=", year(start), "&month1=", month(start), "&day1=", day(start),
+    "&year2=", year(end),   "&month2=", month(end),   "&day2=", day(end)
+  )
+
+  for (attempt in seq_len(max_tries)) {
+    out <- tryCatch(
+      read_csv(url, na = c("M", ""), progress = FALSE,
+               col_types = cols(station = "c", valid = "c", tmpf = "d")),
+      error = function(e) NULL
+    )
+    if (!is.null(out) && nrow(out) > 0) {
+      saveRDS(out, cache_file)
+      Sys.sleep(1.5)
+      return(out)
+    }
+    message("  Retry ", attempt, " failed for ", stn, " (", start, ")...")
+    Sys.sleep(3)
+  }
+  warning("Could not fetch ", stn, " starting ", start)
+  NULL
+}
+
+starts <- seq(as.Date("2023-10-15"), as.Date("2025-10-15"), by = "1 year")
+chunks <- tibble(start = starts, end = c(starts[-1], as.Date("2026-10-16")))
+
+obs_raw <- map_dfr(station_meta$station, function(stn) {
+  map_dfr(seq_len(nrow(chunks)), function(i) {
+    message("Checking/Fetching ", stn, " | ", chunks$start[i], " to ", chunks$end[i])
+    fetch_asos_cached(stn, chunks$start[i], chunks$end[i])
+  })
+})
+
+stopifnot(nrow(obs_raw) > 0)
+
+observations <- obs_raw %>%
+  mutate(
+    valid = as.POSIXct(valid, format = "%Y-%m-%d %H:%M", tz = "UTC"),
+    # ASOS routine reports occur at :51-:56 and represent the top of the next hour
+    time  = round_date(valid, "hour")
+  ) %>%
+  filter(!is.na(time), !is.na(tmpf)) %>%
+  group_by(station, time) %>%
+  summarize(observed_temp_f = mean(tmpf), .groups = "drop")
+# 3. Dynamic Clock-Alignment Verification
+shift_check <- map_dfr(-6:6, function(h) {
+  joined <- forecast_raw %>%
+    mutate(time = time + hours(h)) %>%
+    inner_join(observations, by = c("station", "time"))
+  tibble(
+    shift_h = h,
+    n       = nrow(joined),
+    mae     = if (nrow(joined) > 0) mean(abs(joined$forecast_temp_f - joined$observed_temp_f)) else NA_real_
+  )
+})
+
+print(shift_check, n = 13)
+best_shift <- shift_check %>% filter(n > 0, !is.na(mae)) %>% slice_min(mae, n = 1) %>% pull(shift_h)
+message("Optimal clock shift (hours added to model time): +", best_shift)
+# 4. Final Analytical Join & Save 
+analytical_weather <- forecast_raw %>%
+  mutate(time = time + hours(best_shift)) %>%
+  inner_join(observations, by = c("station", "time")) %>%
+  left_join(station_meta %>% select(-location_id), by = "station") %>%
+  mutate(
+    temp_error    = forecast_temp_f - observed_temp_f,
+    time_local    = with_tz(time, "America/New_York"),
+    hour_local    = hour(time_local),
+    month_of_year = month(time_local, label = TRUE, abbr = TRUE)
+  ) %>%
+  drop_na(temp_error)
+
+saveRDS(analytical_weather, "data/processed/analytical_weather.rds")
+message("Saved analytical_weather.rds | Rows: ", nrow(analytical_weather))
+# 5. Exploratory Data Analysis Plots
+y_limits <- quantile(analytical_weather$temp_error, c(0.005, 0.995), na.rm = TRUE)
+
+# EDA 1: Monthly Bias Across Topography
+p_monthly_bias <- ggplot(analytical_weather, aes(x = month_of_year, y = temp_error, fill = station)) +
+  geom_boxplot(outlier.shape = NA, linewidth = 0.4, width = 0.7) +
+  geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.7) +
+  facet_wrap(~ station, ncol = 2) +
+  coord_cartesian(ylim = y_limits) +
+  scale_fill_viridis_d(option = "cividis") +
+  labs(
+    title    = "Systematic Model Bias Across New England Topography",
+    subtitle = "Positive = model warmer than observed (central 99% of errors shown)",
+    x = "Month", y = "Temperature Error (°F)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 45, hjust = 1),
+        strip.text = element_text(face = "bold"))
+
+# EDA 2: Absolute Error Ordered by Elevation
+p_elevation <- analytical_weather %>%
+  mutate(station_label = fct_reorder(paste0(station, " (", elevation_m, " m)"), elevation_m)) %>%
+  ggplot(aes(x = station_label, y = abs(temp_error), fill = station_label)) +
+  geom_boxplot(alpha = 0.85, outlier.alpha = 0.08, outlier.size = 0.4) +
+  scale_fill_viridis_d(option = "cividis") +
+  labs(
+    title    = "Absolute Model Error by Station, Ordered by Elevation",
+    subtitle = "Stations ordered from lowest (ACK, 9 m) to highest (MWN, 1,899 m)",
+    x = "Station (Elevation)", y = "Absolute Temperature Error (°F)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 30, hjust = 1))
+
+# EDA 3: Diurnal Cycle Error Wave
+p_diurnal <- ggplot(analytical_weather, aes(x = factor(hour_local), y = temp_error, fill = station)) +
+  geom_boxplot(outlier.alpha = 0.05, outlier.size = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_wrap(~ station, ncol = 4) +
+  scale_x_discrete(breaks = c(0, 6, 12, 18)) +
+  scale_fill_viridis_d(option = "cividis") +
+  labs(
+    title    = "Model Temperature Error by Time of Day",
+    subtitle = "Positive = model warmer than observed; local New York time",
+    x = "Hour of Day (Local)", y = "Temperature Error (°F)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+
+ggsave("plots/eda_01_monthly_bias.png",    p_monthly_bias, width = 12, height = 10, dpi = 300)
+ggsave("plots/eda_02_elevation_error.png", p_elevation,    width = 10, height = 6,  dpi = 300)
+ggsave("plots/eda_03_diurnal_error.png",   p_diurnal,      width = 12, height = 7,  dpi = 300)
