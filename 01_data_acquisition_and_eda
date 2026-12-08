@@ -110,7 +110,7 @@ shift_check <- map_dfr(-6:6, function(h) {
 print(shift_check, n = 13)
 best_shift <- shift_check %>% filter(n > 0, !is.na(mae)) %>% slice_min(mae, n = 1) %>% pull(shift_h)
 message("Optimal clock shift (hours added to model time): +", best_shift)
-# 4. Final Analytical Join & Save ----------------------------------------------
+# 4. Final Analytical Join & Save 
 analytical_weather <- forecast_raw %>%
   mutate(time = time + hours(best_shift)) %>%
   inner_join(observations, by = c("station", "time")) %>%
